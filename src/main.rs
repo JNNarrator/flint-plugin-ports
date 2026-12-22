@@ -138,15 +138,43 @@ struct Port {
 #[derive(Debug, Clone, PartialEq)]
 struct Proc {
     pid: u32,
+    ppid: u32,
     cpu: f32,
     mem_kb: u64,
     cmd: String,
+}
+
+/// One launchd job. macOS starts services from launchd, so killing a service
+/// process just makes launchd start it again; stopping the *job* is the
+/// operation the user wants. `brew` is the `brew services` name when the
+/// label is `homebrew.mxcl.<name>`.
+#[derive(Debug, Clone, PartialEq)]
+struct Service {
+    label: String,
+    pid: Option<u32>,
+    brew: Option<String>,
+    /// `brew services list` status (`started` / `stopped` / `none`).
+    brew_status: Option<String>,
+}
+
+impl Service {
+    fn name(&self) -> &str {
+        self.brew.as_deref().unwrap_or(&self.label)
+    }
+
+    fn running(&self) -> bool {
+        self.pid.is_some() || self.brew_status.as_deref() == Some("started")
+    }
 }
 
 #[derive(Debug, Default)]
 struct Snapshot {
     ports: Vec<Port>,
     procs: Vec<Proc>,
+    services: Vec<Service>,
+    /// The brew executable that answered `brew services list`, reused for
+    /// service actions.
+    brew_program: Option<String>,
     at: Option<Instant>,
 }
 
@@ -161,6 +189,7 @@ enum Mode {
     #[default]
     Ports,
     Processes,
+    Services,
 }
 
 #[derive(Default)]
@@ -175,6 +204,13 @@ struct App {
     /// A scan has finished at least once, so `shell.exec` is granted and the
     /// open path may read the machine inline instead of asking for a click.
     scanned_ok: bool,
+    /// The current user's uid, read once and reused for `launchctl gui/<uid>`.
+    uid: Option<String>,
+    /// Services this session stopped with `launchctl bootout`. Bootout removes
+    /// a non-brew job from `launchctl list` entirely, and a row that vanishes
+    /// cannot be started again from here; keeping it in the list as 已停止 is
+    /// what makes stop/start a round trip.
+    remembered: Vec<Service>,
 }
 
 impl App {
@@ -355,6 +391,9 @@ impl App {
         match (item, action) {
             (Some(id), "copy") => self.copy_row(reader, writer, id),
             (Some(id), "reveal") => self.reveal_row(reader, writer, id),
+            (Some(id), "stop_service") => self.service_action(reader, writer, id, "stop"),
+            (Some(id), "start_service") => self.service_action(reader, writer, id, "start"),
+            (Some(id), "restart_service") => self.service_action(reader, writer, id, "restart"),
             (Some(id), "kill") => self.kill_row(reader, writer, id),
             (Some(id), _) => self.copy_row(reader, writer, id),
             (None, "refresh") => {
@@ -366,10 +405,13 @@ impl App {
             }
             (None, "notice") => self.status = None,
             (None, other) if other.starts_with("filter:") => {
-                self.mode = if other == "filter:procs" {
-                    Mode::Processes
-                } else {
-                    Mode::Ports
+                // A port number typed in the port tab would leave the 服务
+                // tab looking empty; each tab starts with a clean filter.
+                self.query.clear();
+                self.mode = match other {
+                    "filter:procs" => Mode::Processes,
+                    "filter:services" => Mode::Services,
+                    _ => Mode::Ports,
                 };
                 self.status = None;
                 self.pending_kill = None;
@@ -383,7 +425,23 @@ impl App {
 
     fn rescan(&mut self, reader: &mut impl Read, writer: &mut impl Write) {
         match scan(reader, writer) {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                // Keep the services this session stopped visible: bootout
+                // removed them from launchctl's list. If one is in the fresh
+                // list again (started elsewhere), forget the remembered copy.
+                self.remembered
+                    .retain(|service| {
+                        !snapshot
+                            .services
+                            .iter()
+                            .any(|fresh| fresh.label == service.label)
+                    });
+                for service in &self.remembered {
+                    snapshot.services.push(service.clone());
+                }
+                snapshot
+                    .services
+                    .sort_by_key(|service| service.name().to_lowercase());
                 self.snapshot = snapshot;
                 self.scanned_ok = true;
                 // A successful read retires the first-use hint and any stale
@@ -400,6 +458,18 @@ impl App {
     }
 
     fn copy_row(&mut self, reader: &mut impl Read, writer: &mut impl Write, id: u64) {
+        // A 服务 row copies its name; a port/process row copies its address
+        // or command line below.
+        if let Some(name) = self
+            .service_row_for_id(id)
+            .map(|service| service.name().to_string())
+        {
+            match ask_host(reader, writer, "clipboard.write", json!({ "text": name })) {
+                Ok(_) => self.status = Some(format!("已复制：{name}")),
+                Err(error) => self.status = Some(format!("复制失败：{error}")),
+            }
+            return;
+        }
         let (pid, port) = decode_id(id);
         let text = match port {
             Some(port) => copy_addr(&self.snapshot.ports, pid, port),
@@ -560,6 +630,203 @@ impl App {
         }
     }
 
+    /// The service that owns a process. launchd tracks the job's own pid, but
+    /// a formula may start a wrapper (`mysqld_safe`) that forks the real
+    /// daemon, so a pid match alone misses the process listening on the port.
+    /// Walking up the parent chain covers both.
+    fn service_for_pid(&self, pid: u32) -> Option<&Service> {
+        let mut current = Some(pid);
+        for _ in 0..6 {
+            let pid = current?;
+            if let Some(service) = self
+                .snapshot
+                .services
+                .iter()
+                .find(|service| service.pid == Some(pid))
+            {
+                return Some(service);
+            }
+            current = self
+                .snapshot
+                .procs
+                .iter()
+                .find(|proc| proc.pid == pid)
+                .map(|proc| proc.ppid);
+        }
+        None
+    }
+
+    /// A row in the 服务 list, by its hashed id. Kept separate from
+    /// [`Self::service_for_item`] so a port row's primary "copy address"
+    /// cannot accidentally copy a service name.
+    fn service_row_for_id(&self, id: u64) -> Option<&Service> {
+        self.snapshot
+            .services
+            .iter()
+            .find(|service| service_row_id(&service.label) == id)
+    }
+
+    fn service_for_item(&self, id: u64) -> Option<&Service> {
+        self.service_row_for_id(id).or_else(|| {
+            let (pid, _) = decode_id(id);
+            self.service_for_pid(pid)
+        })
+    }
+
+    /// The current user's uid, read once. `launchctl` wants `gui/<uid>/<label>`
+    /// and there is no way to spell "this user" without it.
+    fn uid(&mut self, reader: &mut impl Read, writer: &mut impl Write) -> Result<String, String> {
+        if let Some(uid) = &self.uid {
+            return Ok(uid.clone());
+        }
+        let output = shell(reader, writer, "/usr/bin/id", &["-u"])?;
+        let uid = output.trim().to_string();
+        if uid.is_empty() {
+            return Err("读不到当前用户 id".to_string());
+        }
+        self.uid = Some(uid.clone());
+        Ok(uid)
+    }
+
+    /// Stop / start / restart a launchd job. Brew-managed services go through
+    /// `brew services`, which knows where the plist is and does the bootout
+    /// itself; everything else uses launchctl in the user's GUI domain.
+    fn service_action(
+        &mut self,
+        reader: &mut impl Read,
+        writer: &mut impl Write,
+        id: u64,
+        action: &str,
+    ) {
+        let Some(service) = self.service_for_item(id).cloned() else {
+            self.status = Some("找不到这个服务，点「刷新」".to_string());
+            return;
+        };
+        let result = match service.brew.as_deref() {
+            Some(name) => {
+                let program = self
+                    .snapshot
+                    .brew_program
+                    .clone()
+                    .unwrap_or_else(|| "/opt/homebrew/bin/brew".to_string());
+                let verb = match action {
+                    "stop" => "stop",
+                    "start" => "start",
+                    _ => "restart",
+                };
+                shell_lenient(reader, writer, &program, &["services", verb, name]).map(|_| {
+                    format!(
+                        "已{}服务：{name}",
+                        match action {
+                            "stop" => "停止",
+                            "start" => "启动",
+                            _ => "重启",
+                        }
+                    )
+                })
+            }
+            None => {
+                let uid = match self.uid(reader, writer) {
+                    Ok(uid) => uid,
+                    Err(error) => {
+                        self.status = Some(format!("服务操作失败：{error}"));
+                        return;
+                    }
+                };
+                let domain = format!("gui/{uid}");
+                let target = format!("{domain}/{}", service.label);
+                match action {
+                    "stop" => shell_lenient(
+                        reader,
+                        writer,
+                        "/bin/launchctl",
+                        &["bootout", &target],
+                    )
+                    .map(|_| format!("已停止服务：{}", service.name())),
+                    "start" => {
+                        // A job that is loaded but stopped starts with
+                        // `kickstart`; one that was booted out needs its plist
+                        // back. Try both, in that order.
+                        let home = std::env::var("HOME").unwrap_or_default();
+                        let plist =
+                            format!("{home}/Library/LaunchAgents/{}.plist", service.label);
+                        shell_lenient(
+                            reader,
+                            writer,
+                            "/bin/launchctl",
+                            &["bootstrap", &domain, &plist],
+                        )
+                        .or_else(|_| {
+                            shell_lenient(
+                                reader,
+                                writer,
+                                "/bin/launchctl",
+                                &["kickstart", &target],
+                            )
+                        })
+                        .map(|_| format!("已启动服务：{}", service.name()))
+                    }
+                    _ => shell_lenient(
+                        reader,
+                        writer,
+                        "/bin/launchctl",
+                        &["kickstart", "-k", &target],
+                    )
+                    .map(|_| format!("已重启服务：{}", service.name())),
+                }
+            }
+        };
+        match result {
+            Ok(message) => {
+                if action == "stop" {
+                    if !self.remembered.iter().any(|s| s.label == service.label) {
+                        self.remembered.push(Service {
+                            label: service.label.clone(),
+                            pid: None,
+                            brew: service.brew.clone(),
+                            brew_status: None,
+                        });
+                    }
+                } else {
+                    self.remembered.retain(|s| s.label != service.label);
+                }
+                self.rescan(reader, writer);
+                self.status = Some(message);
+            }
+            Err(error) => {
+                // The service may be half-changed; show the machine as it is.
+                self.rescan(reader, writer);
+                self.status = Some(format!("服务操作失败：{error}"));
+            }
+        }
+    }
+
+    /// Every launchd job in the user's domain (Apple's own excluded), running
+    /// or stopped. This is the list that answers "stop it and keep it
+    /// stopped".
+    fn service_rows(&self, needle: &str) -> Vec<ServiceRow> {
+        let mut rows: Vec<ServiceRow> = self
+            .snapshot
+            .services
+            .iter()
+            .map(|service| ServiceRow {
+                label: service.label.clone(),
+                name: service.name().to_string(),
+                pid: service.pid,
+                running: service.running(),
+            })
+            .filter(|row| row.matches(needle))
+            .collect();
+        rows.sort_by(|a, b| {
+            b.running.cmp(&a.running).then_with(|| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+            })
+        });
+        rows
+    }
+
     /// Is this pid still in the last snapshot? Used right before a kill: the
     /// two-step confirmation can span seconds, and a process that exited in
     /// that window would otherwise produce a bare "No such process".
@@ -572,6 +839,8 @@ impl App {
         let needle = self.query.trim().to_lowercase();
         let all_ports = self.port_rows("");
         let all_procs = self.proc_rows("");
+        #[cfg(target_os = "macos")]
+        let all_services = self.service_rows("");
 
         let items: Vec<Value> = match self.mode {
             Mode::Ports => self
@@ -585,6 +854,12 @@ impl App {
                 .into_iter()
                 .take(100)
                 .map(proc_item)
+                .collect(),
+            Mode::Services => self
+                .service_rows(&needle)
+                .into_iter()
+                .take(100)
+                .map(service_item)
                 .collect(),
         };
 
@@ -603,23 +878,34 @@ impl App {
             }));
         }
 
+        let mut filters = vec![
+            json!({
+                "id": "filter:ports",
+                "label": "监听端口",
+                "selected": self.mode == Mode::Ports,
+                "count": all_ports.len()
+            }),
+            json!({
+                "id": "filter:procs",
+                "label": "进程",
+                "selected": self.mode == Mode::Processes,
+                "count": all_procs.len()
+            }),
+        ];
+        // Service management is launchd-specific; the list is empty on
+        // Windows, so the filter would only be a dead tab there.
+        #[cfg(target_os = "macos")]
+        filters.push(json!({
+            "id": "filter:services",
+            "label": "服务",
+            "selected": self.mode == Mode::Services,
+            "count": all_services.len()
+        }));
+
         json!({
             "List": {
                 "items": items,
-                "filters": [
-                    {
-                        "id": "filter:ports",
-                        "label": "监听端口",
-                        "selected": self.mode == Mode::Ports,
-                        "count": all_ports.len()
-                    },
-                    {
-                        "id": "filter:procs",
-                        "label": "进程",
-                        "selected": self.mode == Mode::Processes,
-                        "count": all_procs.len()
-                    }
-                ],
+                "filters": filters,
                 "actions": actions
             }
         })
@@ -647,6 +933,7 @@ impl App {
                     cmd: String::new(),
                     cpu: 0.0,
                     mem_kb: 0,
+                    service: None,
                 });
             if row.name.is_empty() {
                 row.name = port.name.clone();
@@ -672,6 +959,9 @@ impl App {
                 if row.name.is_empty() {
                     row.name = short_name(&row.cmd);
                 }
+                row.service = self
+                    .service_for_pid(row.pid)
+                    .map(|service| service.name().to_string());
                 row
             })
             .collect();
@@ -690,6 +980,9 @@ impl App {
                 cpu: proc.cpu,
                 mem_kb: proc.mem_kb,
                 cmd: proc.cmd.clone(),
+                service: self
+                    .service_for_pid(proc.pid)
+                    .map(|service| service.name().to_string()),
             })
             .filter(|row| row.matches(needle))
             .collect();
@@ -714,6 +1007,10 @@ struct PortRow {
     cmd: String,
     cpu: f32,
     mem_kb: u64,
+    /// The launchd service this process belongs to, when there is one. A
+    /// service process is killed and restarted by launchd, so its row offers
+    /// stop/restart instead of a plain kill.
+    service: Option<String>,
 }
 
 impl PortRow {
@@ -738,6 +1035,7 @@ struct ProcRow {
     cpu: f32,
     mem_kb: u64,
     cmd: String,
+    service: Option<String>,
 }
 
 impl ProcRow {
@@ -757,18 +1055,32 @@ fn port_item(row: PortRow) -> Value {
     } else {
         format!("{} · {}", row.name, row.addrs.join(" / "))
     };
+    let service = row.service.is_some();
+    let subtitle = if service {
+        format!("PID {} · 服务", row.pid)
+    } else {
+        format!("PID {}", row.pid)
+    };
+    let mut actions = vec![
+        json!({ "id": "copy", "title": "复制地址", "kind": "custom", "primary": true }),
+        json!({ "id": "copy", "title": "复制", "kind": "custom", "primary": false }),
+        json!({ "id": "reveal", "title": "定位", "kind": "custom", "primary": false }),
+    ];
+    // A service process comes back when killed; the only useful verbs are
+    // stop and restart of the job.
+    if service {
+        actions.push(json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }));
+        actions.push(json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }));
+    } else {
+        actions.push(json!({ "id": "kill", "title": "结束", "kind": "custom", "primary": false }));
+    }
     json!({
         "id": row_id(row.pid, Some(row.port)),
         "title": title,
         "caption": format!(":{}", row.port),
-        "subtitle": format!("PID {}", row.pid),
+        "subtitle": subtitle,
         "icon": { "kind": "symbol", "name": "network" },
-        "actions": [
-            { "id": "copy", "title": "复制地址", "kind": "custom", "primary": true },
-            { "id": "copy", "title": "复制", "kind": "custom", "primary": false },
-            { "id": "reveal", "title": "定位", "kind": "custom", "primary": false },
-            { "id": "kill", "title": "结束", "kind": "custom", "primary": false }
-        ],
+        "actions": actions,
         "source": PLUGIN_ID
     })
 }
@@ -779,18 +1091,79 @@ fn proc_item(row: ProcRow) -> Value {
     } else {
         format_kb(row.mem_kb)
     };
+    let service = row.service.is_some();
+    // The caption column is what keeps rows aligned; for a service the pid
+    // moves to the subtitle so the word 服务 gets the fixed-width cell.
+    let (caption, subtitle) = if service {
+        ("服务".to_string(), format!("PID {}", row.pid))
+    } else {
+        (format!("PID {}", row.pid), load)
+    };
+    let mut actions = vec![
+        json!({ "id": "copy", "title": "复制命令", "kind": "custom", "primary": true }),
+        json!({ "id": "copy", "title": "复制", "kind": "custom", "primary": false }),
+        json!({ "id": "reveal", "title": "定位", "kind": "custom", "primary": false }),
+    ];
+    if service {
+        actions.push(json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }));
+        actions.push(json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }));
+    } else {
+        actions.push(json!({ "id": "kill", "title": "结束", "kind": "custom", "primary": false }));
+    }
     json!({
         "id": row_id(row.pid, None),
         "title": row.name,
-        "caption": format!("PID {}", row.pid),
-        "subtitle": load,
+        "caption": caption,
+        "subtitle": subtitle,
         "icon": { "kind": "symbol", "name": "monitor" },
-        "actions": [
-            { "id": "copy", "title": "复制命令", "kind": "custom", "primary": true },
-            { "id": "copy", "title": "复制", "kind": "custom", "primary": false },
-            { "id": "reveal", "title": "定位", "kind": "custom", "primary": false },
-            { "id": "kill", "title": "结束", "kind": "custom", "primary": false }
-        ],
+        "actions": actions,
+        "source": PLUGIN_ID
+    })
+}
+
+struct ServiceRow {
+    label: String,
+    name: String,
+    pid: Option<u32>,
+    running: bool,
+}
+
+impl ServiceRow {
+    fn matches(&self, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        self.name.to_lowercase().contains(needle)
+            || self.label.to_lowercase().contains(needle)
+            || self
+                .pid
+                .is_some_and(|pid| pid.to_string().contains(needle))
+    }
+}
+
+fn service_item(row: ServiceRow) -> Value {
+    let caption = if row.running { "运行中" } else { "已停止" };
+    let subtitle = match row.pid {
+        Some(pid) => format!("PID {pid}"),
+        None => row.label.clone(),
+    };
+    let mut actions = vec![
+        json!({ "id": "copy", "title": "复制名称", "kind": "custom", "primary": true }),
+        json!({ "id": "copy", "title": "复制", "kind": "custom", "primary": false }),
+    ];
+    if row.running {
+        actions.push(json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }));
+        actions.push(json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }));
+    } else {
+        actions.push(json!({ "id": "start_service", "title": "启动", "kind": "custom", "primary": false }));
+    }
+    json!({
+        "id": service_row_id(&row.label),
+        "title": row.name,
+        "caption": caption,
+        "subtitle": subtitle,
+        "icon": { "kind": "symbol", "name": "power" },
+        "actions": actions,
         "source": PLUGIN_ID
     })
 }
@@ -851,13 +1224,37 @@ fn scan(reader: &mut impl Read, writer: &mut impl Write) -> Result<Snapshot, Str
         reader,
         writer,
         "/bin/ps",
-        &["-Ao", "pid=,pcpu=,rss=,ucomm="],
+        &["-Ao", "pid=,ppid=,pcpu=,rss=,ucomm="],
     )?;
+    // Which of these processes launchd owns. `brew services list` adds the
+    // brew name and the state of stopped services, which launchctl alone
+    // cannot say.
+    let brew_program = find_brew(reader, writer);
+    let brew_services = brew_program
+        .as_ref()
+        .and_then(|program| {
+            shell_lenient(reader, writer, program, &["services", "list"]).ok()
+        })
+        .unwrap_or_default();
+    let launch = shell(reader, writer, "/bin/launchctl", &["list"])?;
     Ok(Snapshot {
         ports: parse_lsof(&ports),
         procs: parse_ps(&procs),
+        services: build_services(&launch, &brew_services),
+        brew_program,
         at: Some(Instant::now()),
     })
+}
+
+/// The brew that answers. Homebrew lives in `/opt/homebrew` on Apple silicon
+/// and `/usr/local` on Intel; a Finder-launched app has neither on PATH.
+fn find_brew(reader: &mut impl Read, writer: &mut impl Write) -> Option<String> {
+    for program in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew", "brew"] {
+        if shell_lenient(reader, writer, program, &["--version"]).is_ok() {
+            return Some(program.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -880,6 +1277,8 @@ fn scan(reader: &mut impl Read, writer: &mut impl Write) -> Result<Snapshot, Str
     Ok(Snapshot {
         ports,
         procs,
+        services: Vec::new(),
+        brew_program: None,
         at: Some(Instant::now()),
     })
 }
@@ -984,11 +1383,15 @@ fn parse_ps(text: &str) -> Vec<Proc> {
     let mut procs = Vec::new();
     for line in text.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(pid), Some(cpu), Some(mem)) = (fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(pid), Some(ppid), Some(cpu), Some(mem)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
-        let Ok(pid) = pid.parse::<u32>() else {
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
             continue;
         };
         let cmd = fields.collect::<Vec<_>>().join(" ");
@@ -997,6 +1400,7 @@ fn parse_ps(text: &str) -> Vec<Proc> {
         }
         procs.push(Proc {
             pid,
+            ppid,
             cpu: cpu.parse().unwrap_or(0.0),
             mem_kb: mem.parse().unwrap_or(0),
             cmd,
@@ -1055,12 +1459,95 @@ fn parse_tasklist(text: &str) -> Vec<Proc> {
             .unwrap_or(0);
         procs.push(Proc {
             pid,
+            // tasklist has no parent pid; Windows services are not matched
+            // by ancestry here.
+            ppid: 0,
             cpu: 0.0,
             mem_kb,
             cmd: fields[0].to_string(),
         });
     }
     procs
+}
+
+/// `launchctl list` rows are `PID\tStatus\tLabel`; a stopped job prints `-`
+/// for the pid.
+fn parse_launchctl(text: &str) -> Vec<Service> {
+    let mut services = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(_status), Some(label)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if pid == "PID" {
+            continue;
+        }
+        // Apple's own agents are hundreds of rows and none of them is the
+        // thing a user is trying to stop.
+        if label.starts_with("com.apple.") {
+            continue;
+        }
+        let pid = if pid == "-" { None } else { pid.parse().ok() };
+        services.push(Service {
+            label: label.to_string(),
+            pid,
+            brew: brew_name(label),
+            brew_status: None,
+        });
+    }
+    services
+}
+
+fn brew_name(label: &str) -> Option<String> {
+    label.strip_prefix("homebrew.mxcl.").map(str::to_string)
+}
+
+/// `brew services list` is `Name Status User File`.
+fn parse_brew_services(text: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(status)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if name == "Name" {
+            continue;
+        }
+        rows.push((name.to_string(), status.to_string()));
+    }
+    rows
+}
+
+/// launchctl knows running jobs (and loaded stopped ones); brew knows the
+/// brew name and the state of a service that is not loaded at all.
+fn build_services(launch: &str, brew: &str) -> Vec<Service> {
+    let mut services = parse_launchctl(launch);
+    for (name, status) in parse_brew_services(brew) {
+        let label = format!("homebrew.mxcl.{name}");
+        if let Some(service) = services.iter_mut().find(|service| service.label == label) {
+            service.brew = Some(name);
+            service.brew_status = Some(status);
+        } else {
+            services.push(Service {
+                label,
+                pid: None,
+                brew: Some(name),
+                brew_status: Some(status),
+            });
+        }
+    }
+    services.sort_by_key(|service| service.name().to_lowercase());
+    services
+}
+
+fn service_row_id(label: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "service".hash(&mut hasher);
+    label.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn port_from_addr(addr: &str) -> Option<u16> {
@@ -1249,9 +1736,10 @@ n127.0.0.1:22->10.0.0.2:50000
     #[test]
     fn ps_rows_keep_the_whole_command() {
         let procs = parse_ps(
-            "  4242   3.5  12000 node /Users/me/app/server.js --port 3000\n   99   0.1  45000 postgres -D /opt/pg\n",
+            "  4242   1   3.5  12000 node /Users/me/app/server.js --port 3000\n   99   1   0.1  45000 postgres -D /opt/pg\n",
         );
         assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0].ppid, 1);
         assert_eq!(procs[0].cpu, 3.5);
         assert_eq!(procs[0].mem_kb, 12000);
         assert_eq!(procs[0].cmd, "node /Users/me/app/server.js --port 3000");
@@ -1327,8 +1815,8 @@ Active Connections
         let app = App {
             snapshot: Snapshot {
                 ports: parse_lsof(LSOF),
-                procs: parse_ps("4242 0.5 1000 node server.js\n"),
-                at: Some(Instant::now()),
+                procs: parse_ps("4242 1 0.5 1000 node server.js\n"),
+                ..Snapshot::default()
             },
             ..App::default()
         };
@@ -1344,9 +1832,9 @@ Active Connections
             snapshot: Snapshot {
                 ports: Vec::new(),
                 procs: parse_ps(
-                    "1 0.1 100 a\n2 9.0 10 b\n3 0.0 999 c\n",
+                    "1 0 0.1 100 a\n2 1 9.0 10 b\n3 1 0.0 999 c\n",
                 ),
-                at: Some(Instant::now()),
+                ..Snapshot::default()
             },
             ..App::default()
         };
@@ -1366,6 +1854,58 @@ Active Connections
         assert_eq!(short_name("C:\\Program Files\\Code.exe --new-window"), "Code");
         assert_eq!(short_name("python -m http.server"), "python");
         assert_eq!(short_name(""), "");
+    }
+
+    #[test]
+    fn a_service_wrapper_marks_the_daemon_it_forks() {
+        // brew's mysql job runs mysqld_safe, which forks mysqld: launchd
+        // tracks the wrapper's pid, the port belongs to the child.
+        let app = App {
+            snapshot: Snapshot {
+                procs: parse_ps("26865 1 0.0 100 mysqld_safe\n26964 26865 0.5 200 mysqld\n"),
+                services: vec![Service {
+                    label: "homebrew.mxcl.mysql".into(),
+                    pid: Some(26865),
+                    brew: Some("mysql".into()),
+                    brew_status: Some("started".into()),
+                }],
+                ..Snapshot::default()
+            },
+            ..App::default()
+        };
+        assert_eq!(
+            app.service_for_pid(26964).map(|service| service.name()),
+            Some("mysql")
+        );
+    }
+
+    #[test]
+    fn launchctl_lists_jobs_with_and_without_pids() {
+        let text = "PID\tStatus\tLabel\n-\t0\tcom.apple.foo\n1234\t0\thomebrew.mxcl.mysql\n-\t78\tcom.example.agent\n";
+        let services = parse_launchctl(text);
+        assert_eq!(services.len(), 2, "Apple's own agents are not listed");
+        assert_eq!(services[0].label, "homebrew.mxcl.mysql");
+        assert_eq!(services[0].pid, Some(1234));
+        assert_eq!(services[0].brew.as_deref(), Some("mysql"));
+        assert_eq!(services[1].pid, None);
+    }
+
+    #[test]
+    fn brew_services_adds_services_launchctl_did_not_load() {
+        let launch = "PID\tStatus\tLabel\n1234\t0\thomebrew.mxcl.mysql\n";
+        let brew = "Name Status User File\nmysql started me ~/x.plist\nredis stopped me ~/y.plist\n";
+        let services = build_services(launch, brew);
+        assert_eq!(services.len(), 2);
+        let mysql = services.iter().find(|s| s.name() == "mysql").unwrap();
+        assert!(mysql.running());
+        let redis = services.iter().find(|s| s.name() == "redis").unwrap();
+        assert!(!redis.running(), "stopped services still belong in the list");
+    }
+
+    #[test]
+    fn service_row_ids_are_stable_and_distinct() {
+        assert_eq!(service_row_id("homebrew.mxcl.mysql"), service_row_id("homebrew.mxcl.mysql"));
+        assert_ne!(service_row_id("homebrew.mxcl.mysql"), service_row_id("homebrew.mxcl.redis"));
     }
 
     #[test]
