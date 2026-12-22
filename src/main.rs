@@ -493,6 +493,14 @@ impl App {
         }
 
         self.pending_kill = None;
+        // The confirmation can take seconds. A process that exited in between
+        // must not be signalled, and a stale row must not survive: re-read the
+        // machine before asking for the kill.
+        self.rescan(reader, writer);
+        if !self.pid_present(pid) {
+            self.status = Some(format!("{name}（PID {pid}）已经不在了，列表已刷新"));
+            return;
+        }
         match ask_host(reader, writer, "process.kill", json!({ "pid": pid })) {
             Ok(_) => {
                 // Rescan first: it retires stale notices, and the success
@@ -500,8 +508,26 @@ impl App {
                 self.rescan(reader, writer);
                 self.status = Some(format!("已发送结束信号：{name}（PID {pid}）"));
             }
-            Err(error) => self.status = Some(format!("结束失败：{error}")),
+            Err(error) => {
+                let already_gone = is_already_gone(&error);
+                // A failed kill still leaves a stale row on screen; refresh
+                // either way so the list matches the machine.
+                self.rescan(reader, writer);
+                self.status = Some(if already_gone {
+                    format!("{name}（PID {pid}）已经不在了，列表已刷新")
+                } else {
+                    format!("结束失败：{error}")
+                });
+            }
         }
+    }
+
+    /// Is this pid still in the last snapshot? Used right before a kill: the
+    /// two-step confirmation can span seconds, and a process that exited in
+    /// that window would otherwise produce a bare "No such process".
+    fn pid_present(&self, pid: u32) -> bool {
+        self.snapshot.procs.iter().any(|proc| proc.pid == pid)
+            || self.snapshot.ports.iter().any(|port| port.pid == pid)
     }
 
     fn build_view(&self) -> Value {
@@ -1037,6 +1063,16 @@ fn short_name(cmd: &str) -> String {
     };
     let base = candidate.rsplit(['/', '\\']).next().unwrap_or(candidate);
     base.strip_suffix(".exe").unwrap_or(base).to_string()
+}
+
+/// `kill` on a pid that is already gone. macOS says "No such process (os
+/// error 3)"; Windows' taskkill reports a different string, so match the
+/// common forms rather than one platform's wording.
+fn is_already_gone(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("no such process")
+        || error.contains("os error 3")
+        || error.contains("not found")
 }
 
 fn format_kb(kb: u64) -> String {
