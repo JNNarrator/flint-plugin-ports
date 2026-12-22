@@ -354,6 +354,7 @@ impl App {
     ) {
         match (item, action) {
             (Some(id), "copy") => self.copy_row(reader, writer, id),
+            (Some(id), "reveal") => self.reveal_row(reader, writer, id),
             (Some(id), "kill") => self.kill_row(reader, writer, id),
             (Some(id), _) => self.copy_row(reader, writer, id),
             (None, "refresh") => {
@@ -416,6 +417,43 @@ impl App {
         ) {
             Ok(_) => self.status = Some(format!("已复制：{}", shorten(&text, 60))),
             Err(error) => self.status = Some(format!("复制失败：{error}")),
+        }
+    }
+
+    /// Reveal the program behind a row in Finder (macOS) or Explorer
+    /// (Windows). The executable path is read on demand: the process list
+    /// keeps only `ucomm`, so the path would be one more column nobody reads
+    /// until they click.
+    fn reveal_row(&mut self, reader: &mut impl Read, writer: &mut impl Write, id: u64) {
+        let (pid, port) = decode_id(id);
+        let name = match port {
+            Some(port) => self
+                .snapshot
+                .ports
+                .iter()
+                .find(|item| item.pid == pid && item.port == port)
+                .map(|item| item.name.clone())
+                .unwrap_or_else(|| pid.to_string()),
+            None => self
+                .snapshot
+                .procs
+                .iter()
+                .find(|proc| proc.pid == pid)
+                .map(|proc| short_name(&proc.cmd))
+                .unwrap_or_else(|| pid.to_string()),
+        };
+        match executable_path(pid, reader, writer) {
+            Ok(path) if !path.is_empty() => {
+                let target = bundle_path(&path);
+                match reveal(&target, reader, writer) {
+                    Ok(()) => self.status = Some(format!("已在 Finder 中定位：{target}")),
+                    Err(error) => self.status = Some(format!("定位失败：{error}")),
+                }
+            }
+            // A system process owned by root answers with an empty path; the
+            // pid is still killable, but there is nothing to show in Finder.
+            Ok(_) => self.status = Some(format!("读不到 {name}（PID {pid}）的程序位置")),
+            Err(error) => self.status = Some(format!("定位失败：{error}")),
         }
     }
 
@@ -728,6 +766,7 @@ fn port_item(row: PortRow) -> Value {
         "actions": [
             { "id": "copy", "title": "复制地址", "kind": "custom", "primary": true },
             { "id": "copy", "title": "复制", "kind": "custom", "primary": false },
+            { "id": "reveal", "title": "定位", "kind": "custom", "primary": false },
             { "id": "kill", "title": "结束", "kind": "custom", "primary": false }
         ],
         "source": PLUGIN_ID
@@ -749,6 +788,7 @@ fn proc_item(row: ProcRow) -> Value {
         "actions": [
             { "id": "copy", "title": "复制命令", "kind": "custom", "primary": true },
             { "id": "copy", "title": "复制", "kind": "custom", "primary": false },
+            { "id": "reveal", "title": "定位", "kind": "custom", "primary": false },
             { "id": "kill", "title": "结束", "kind": "custom", "primary": false }
         ],
         "source": PLUGIN_ID
@@ -876,6 +916,31 @@ fn shell(
         } else {
             format!("{program} 退出码 {code}：{}", shorten(detail, 120))
         });
+    }
+    Ok(stdout.to_string())
+}
+
+/// Run a command and ignore its exit code. Used where success is not 0:
+/// `explorer /select,` reports 1 after doing its job.
+fn shell_lenient(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    program: &str,
+    args: &[&str],
+) -> Result<String, String> {
+    let reply = ask_host(
+        reader,
+        writer,
+        "shell.exec",
+        json!({ "program": program, "args": args }),
+    )?;
+    let stdout = reply.get("stdout").and_then(Value::as_str).unwrap_or("");
+    let timed_out = reply
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if timed_out {
+        return Err("命令超时".to_string());
     }
     Ok(stdout.to_string())
 }
@@ -1065,6 +1130,59 @@ fn short_name(cmd: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(base).to_string()
 }
 
+/// The executable behind a pid. macOS `comm` is the full path (with spaces);
+/// Windows has to ask PowerShell, since tasklist only has the image name.
+fn executable_path(
+    pid: u32,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let pid_text = pid.to_string();
+        let output = shell(reader, writer, "/bin/ps", &["-p", &pid_text, "-o", "comm="])?;
+        Ok(output.trim().to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).Path");
+        let output = shell(
+            reader,
+            writer,
+            "powershell.exe",
+            &["-NoProfile", "-Command", &script],
+        )?;
+        Ok(output.trim().to_string())
+    }
+}
+
+/// Reveal a path in the file manager. `open -R` selects the item instead of
+/// launching it; Explorer uses `/select,`.
+fn reveal(path: &str, reader: &mut impl Read, writer: &mut impl Write) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        shell_lenient(reader, writer, "/usr/bin/open", &["-R", path])?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let select = format!("/select,{path}");
+        // Explorer exits 1 even when the selection worked, so the code is
+        // not a verdict here.
+        let _ = shell_lenient(reader, writer, "explorer.exe", &[&select]);
+        Ok(())
+    }
+}
+
+/// An app bundle's executable lives at `.app/Contents/MacOS/...`; revealing
+/// the binary inside the bundle is not what "show me the program" means.
+fn bundle_path(path: &str) -> String {
+    match path.find(".app/") {
+        Some(index) => format!("{}.app", &path[..index]),
+        None => path.to_string(),
+    }
+}
+
 /// `kill` on a pid that is already gone. macOS says "No such process (os
 /// error 3)"; Windows' taskkill reports a different string, so match the
 /// common forms rather than one platform's wording.
@@ -1248,6 +1366,15 @@ Active Connections
         assert_eq!(short_name("C:\\Program Files\\Code.exe --new-window"), "Code");
         assert_eq!(short_name("python -m http.server"), "python");
         assert_eq!(short_name(""), "");
+    }
+
+    #[test]
+    fn app_bundles_are_revealed_as_bundles() {
+        assert_eq!(
+            bundle_path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            "/Applications/Google Chrome.app"
+        );
+        assert_eq!(bundle_path("/opt/homebrew/bin/node"), "/opt/homebrew/bin/node");
     }
 
     #[test]

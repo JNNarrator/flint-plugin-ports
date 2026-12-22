@@ -1,7 +1,7 @@
 schema = "spark/1"
 id = "dev.flint.ports"
 name = "端口与进程"
-version = "0.1.1"
+version = "0.1.2"
 description = "查看监听端口与占用进程，按端口或进程名搜索，结束进程"
 entry = "flint-plugin-ports"
 # A port list is something you keep open while restarting a dev server; the
