@@ -1,0 +1,4 @@
+/target
+*.flintplugin
+.DS_Store
+/flint-plugin-ports

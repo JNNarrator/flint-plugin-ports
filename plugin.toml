@@ -1,0 +1,14 @@
+schema = "spark/1"
+id = "dev.flint.ports"
+name = "端口与进程"
+version = "0.1.0"
+description = "查看监听端口与占用进程，按端口或进程名搜索，结束进程"
+entry = "flint-plugin-ports"
+# A port list is something you keep open while restarting a dev server; the
+# launcher's page is closed by the next search, so the window is its own.
+window = "detached"
+keyword = "端口"
+# ui.window: the list. shell.exec: lsof/ps (netstat/tasklist), one permission
+# prompt with "always allow". process.kill: the 结束 chip. clipboard.write:
+# copying an address or a command line.
+capabilities = ["ui.window", "shell.exec", "process.kill", "clipboard.write"]
