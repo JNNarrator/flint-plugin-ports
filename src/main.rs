@@ -290,8 +290,8 @@ impl App {
     fn open_window(
         &mut self,
         params: &Value,
-        reader: &mut impl Read,
-        writer: &mut impl Write,
+        _reader: &mut impl Read,
+        _writer: &mut impl Write,
     ) -> Value {
         if let Some(id) = params
             .get("item")
@@ -324,7 +324,11 @@ impl App {
                     .to_string(),
             );
         } else if self.snapshot.age().is_none_or(|age| age > OPEN_TTL) {
-            self.rescan(reader, writer);
+            // Do not scan here: `open_window` has a three second budget, and
+            // lsof + ps + launchctl + brew services can exceed it on a busy
+            // machine - the host would then have no window to show. The last
+            // snapshot stays on screen; 刷新 fetches a new one.
+            self.status = Some("数据可能已过期，点「刷新」更新".to_string());
         }
 
         json!({
