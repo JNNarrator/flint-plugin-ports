@@ -38,7 +38,7 @@ jobs:
 
   macos:
     needs: prepare
-    runs-on: macos-13
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
