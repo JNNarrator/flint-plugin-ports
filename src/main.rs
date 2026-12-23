@@ -433,13 +433,12 @@ impl App {
                 // Keep the services this session stopped visible: bootout
                 // removed them from launchctl's list. If one is in the fresh
                 // list again (started elsewhere), forget the remembered copy.
-                self.remembered
-                    .retain(|service| {
-                        !snapshot
-                            .services
-                            .iter()
-                            .any(|fresh| fresh.label == service.label)
-                    });
+                self.remembered.retain(|service| {
+                    !snapshot
+                        .services
+                        .iter()
+                        .any(|fresh| fresh.label == service.label)
+                });
                 for service in &self.remembered {
                     snapshot.services.push(service.clone());
                 }
@@ -483,12 +482,7 @@ impl App {
             self.status = Some("这一行已经没有数据了，点「刷新」重读".to_string());
             return;
         }
-        match ask_host(
-            reader,
-            writer,
-            "clipboard.write",
-            json!({ "text": text }),
-        ) {
+        match ask_host(reader, writer, "clipboard.write", json!({ "text": text })) {
             Ok(_) => self.status = Some(format!("已复制：{}", shorten(&text, 60))),
             Err(error) => self.status = Some(format!("复制失败：{error}")),
         }
@@ -536,12 +530,7 @@ impl App {
     /// The scan keeps only `ucomm` so `ps` output stays under the host's
     /// output cap; the arguments are read here, once, for the row the user
     /// actually copied.
-    fn command_line(
-        &self,
-        reader: &mut impl Read,
-        writer: &mut impl Write,
-        pid: u32,
-    ) -> String {
+    fn command_line(&self, reader: &mut impl Read, writer: &mut impl Write, pid: u32) -> String {
         #[cfg(target_os = "macos")]
         {
             let pid_text = pid.to_string();
@@ -598,9 +587,7 @@ impl App {
             .is_some_and(|(pending, at)| pending == pid && at.elapsed() < KILL_CONFIRM);
         if !confirmed {
             self.pending_kill = Some((pid, Instant::now()));
-            self.status = Some(format!(
-                "再点一次「结束」确认结束 {name}（PID {pid}）"
-            ));
+            self.status = Some(format!("再点一次「结束」确认结束 {name}（PID {pid}）"));
             return;
         }
 
@@ -740,20 +727,16 @@ impl App {
                 let domain = format!("gui/{uid}");
                 let target = format!("{domain}/{}", service.label);
                 match action {
-                    "stop" => shell_lenient(
-                        reader,
-                        writer,
-                        "/bin/launchctl",
-                        &["bootout", &target],
-                    )
-                    .map(|_| format!("已停止服务：{}", service.name())),
+                    "stop" => {
+                        shell_lenient(reader, writer, "/bin/launchctl", &["bootout", &target])
+                            .map(|_| format!("已停止服务：{}", service.name()))
+                    }
                     "start" => {
                         // A job that is loaded but stopped starts with
                         // `kickstart`; one that was booted out needs its plist
                         // back. Try both, in that order.
                         let home = std::env::var("HOME").unwrap_or_default();
-                        let plist =
-                            format!("{home}/Library/LaunchAgents/{}.plist", service.label);
+                        let plist = format!("{home}/Library/LaunchAgents/{}.plist", service.label);
                         shell_lenient(
                             reader,
                             writer,
@@ -761,12 +744,7 @@ impl App {
                             &["bootstrap", &domain, &plist],
                         )
                         .or_else(|_| {
-                            shell_lenient(
-                                reader,
-                                writer,
-                                "/bin/launchctl",
-                                &["kickstart", &target],
-                            )
+                            shell_lenient(reader, writer, "/bin/launchctl", &["kickstart", &target])
                         })
                         .map(|_| format!("已启动服务：{}", service.name()))
                     }
@@ -822,11 +800,9 @@ impl App {
             .filter(|row| row.matches(needle))
             .collect();
         rows.sort_by(|a, b| {
-            b.running.cmp(&a.running).then_with(|| {
-                a.name
-                    .to_lowercase()
-                    .cmp(&b.name.to_lowercase())
-            })
+            b.running
+                .cmp(&a.running)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         rows
     }
@@ -1073,8 +1049,12 @@ fn port_item(row: PortRow) -> Value {
     // A service process comes back when killed; the only useful verbs are
     // stop and restart of the job.
     if service {
-        actions.push(json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }));
-        actions.push(json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }));
+        actions.push(
+            json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }),
+        );
+        actions.push(
+            json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }),
+        );
     } else {
         actions.push(json!({ "id": "kill", "title": "结束", "kind": "custom", "primary": false }));
     }
@@ -1096,12 +1076,14 @@ fn proc_item(row: ProcRow) -> Value {
         format_kb(row.mem_kb)
     };
     let service = row.service.is_some();
-    // The caption column is what keeps rows aligned; for a service the pid
-    // moves to the subtitle so the word 服务 gets the fixed-width cell.
-    let (caption, subtitle) = if service {
-        ("服务".to_string(), format!("PID {}", row.pid))
+    // Keep PID in the fixed caption column for every process row. Moving it
+    // into the subtitle for a service row made PID/CPU jump right on exactly
+    // those rows; the 服务 marker now rides in the subtitle beside the load.
+    let caption = format!("PID {}", row.pid);
+    let subtitle = if service {
+        format!("服务 · {load}")
     } else {
-        (format!("PID {}", row.pid), load)
+        load
     };
     let mut actions = vec![
         json!({ "id": "copy", "title": "复制命令", "kind": "custom", "primary": true }),
@@ -1109,8 +1091,12 @@ fn proc_item(row: ProcRow) -> Value {
         json!({ "id": "reveal", "title": "定位", "kind": "custom", "primary": false }),
     ];
     if service {
-        actions.push(json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }));
-        actions.push(json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }));
+        actions.push(
+            json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }),
+        );
+        actions.push(
+            json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }),
+        );
     } else {
         actions.push(json!({ "id": "kill", "title": "结束", "kind": "custom", "primary": false }));
     }
@@ -1139,14 +1125,16 @@ impl ServiceRow {
         }
         self.name.to_lowercase().contains(needle)
             || self.label.to_lowercase().contains(needle)
-            || self
-                .pid
-                .is_some_and(|pid| pid.to_string().contains(needle))
+            || self.pid.is_some_and(|pid| pid.to_string().contains(needle))
     }
 }
 
 fn service_item(row: ServiceRow) -> Value {
-    let caption = if row.running { "运行中" } else { "已停止" };
+    let caption = if row.running {
+        "运行中"
+    } else {
+        "已停止"
+    };
     let subtitle = match row.pid {
         Some(pid) => format!("PID {pid}"),
         None => row.label.clone(),
@@ -1156,10 +1144,16 @@ fn service_item(row: ServiceRow) -> Value {
         json!({ "id": "copy", "title": "复制", "kind": "custom", "primary": false }),
     ];
     if row.running {
-        actions.push(json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }));
-        actions.push(json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }));
+        actions.push(
+            json!({ "id": "stop_service", "title": "停止", "kind": "custom", "primary": false }),
+        );
+        actions.push(
+            json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }),
+        );
     } else {
-        actions.push(json!({ "id": "start_service", "title": "启动", "kind": "custom", "primary": false }));
+        actions.push(
+            json!({ "id": "start_service", "title": "启动", "kind": "custom", "primary": false }),
+        );
     }
     json!({
         "id": service_row_id(&row.label),
@@ -1236,9 +1230,7 @@ fn scan(reader: &mut impl Read, writer: &mut impl Write) -> Result<Snapshot, Str
     let brew_program = find_brew(reader, writer);
     let brew_services = brew_program
         .as_ref()
-        .and_then(|program| {
-            shell_lenient(reader, writer, program, &["services", "list"]).ok()
-        })
+        .and_then(|program| shell_lenient(reader, writer, program, &["services", "list"]).ok())
         .unwrap_or_default();
     let launch = shell(reader, writer, "/bin/launchctl", &["list"])?;
     Ok(Snapshot {
@@ -1387,12 +1379,9 @@ fn parse_ps(text: &str) -> Vec<Proc> {
     let mut procs = Vec::new();
     for line in text.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(pid), Some(ppid), Some(cpu), Some(mem)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
+        let (Some(pid), Some(ppid), Some(cpu), Some(mem)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
         let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
@@ -1480,8 +1469,7 @@ fn parse_launchctl(text: &str) -> Vec<Service> {
     let mut services = Vec::new();
     for line in text.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(pid), Some(_status), Some(label)) =
-            (fields.next(), fields.next(), fields.next())
+        let (Some(pid), Some(_status), Some(label)) = (fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
@@ -1679,9 +1667,7 @@ fn bundle_path(path: &str) -> String {
 /// common forms rather than one platform's wording.
 fn is_already_gone(error: &str) -> bool {
     let error = error.to_lowercase();
-    error.contains("no such process")
-        || error.contains("os error 3")
-        || error.contains("not found")
+    error.contains("no such process") || error.contains("os error 3") || error.contains("not found")
 }
 
 fn format_kb(kb: u64) -> String {
@@ -1835,9 +1821,7 @@ Active Connections
         let app = App {
             snapshot: Snapshot {
                 ports: Vec::new(),
-                procs: parse_ps(
-                    "1 0 0.1 100 a\n2 1 9.0 10 b\n3 1 0.0 999 c\n",
-                ),
+                procs: parse_ps("1 0 0.1 100 a\n2 1 9.0 10 b\n3 1 0.0 999 c\n"),
                 ..Snapshot::default()
             },
             ..App::default()
@@ -1852,10 +1836,15 @@ Active Connections
     fn names_are_basenames_without_exe() {
         assert_eq!(short_name("/usr/local/bin/node server.js"), "node");
         assert_eq!(
-            short_name("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=renderer"),
+            short_name(
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=renderer"
+            ),
             "Google Chrome"
         );
-        assert_eq!(short_name("C:\\Program Files\\Code.exe --new-window"), "Code");
+        assert_eq!(
+            short_name("C:\\Program Files\\Code.exe --new-window"),
+            "Code"
+        );
         assert_eq!(short_name("python -m http.server"), "python");
         assert_eq!(short_name(""), "");
     }
@@ -1897,19 +1886,29 @@ Active Connections
     #[test]
     fn brew_services_adds_services_launchctl_did_not_load() {
         let launch = "PID\tStatus\tLabel\n1234\t0\thomebrew.mxcl.mysql\n";
-        let brew = "Name Status User File\nmysql started me ~/x.plist\nredis stopped me ~/y.plist\n";
+        let brew =
+            "Name Status User File\nmysql started me ~/x.plist\nredis stopped me ~/y.plist\n";
         let services = build_services(launch, brew);
         assert_eq!(services.len(), 2);
         let mysql = services.iter().find(|s| s.name() == "mysql").unwrap();
         assert!(mysql.running());
         let redis = services.iter().find(|s| s.name() == "redis").unwrap();
-        assert!(!redis.running(), "stopped services still belong in the list");
+        assert!(
+            !redis.running(),
+            "stopped services still belong in the list"
+        );
     }
 
     #[test]
     fn service_row_ids_are_stable_and_distinct() {
-        assert_eq!(service_row_id("homebrew.mxcl.mysql"), service_row_id("homebrew.mxcl.mysql"));
-        assert_ne!(service_row_id("homebrew.mxcl.mysql"), service_row_id("homebrew.mxcl.redis"));
+        assert_eq!(
+            service_row_id("homebrew.mxcl.mysql"),
+            service_row_id("homebrew.mxcl.mysql")
+        );
+        assert_ne!(
+            service_row_id("homebrew.mxcl.mysql"),
+            service_row_id("homebrew.mxcl.redis")
+        );
     }
 
     #[test]
@@ -1918,7 +1917,29 @@ Active Connections
             bundle_path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
             "/Applications/Google Chrome.app"
         );
-        assert_eq!(bundle_path("/opt/homebrew/bin/node"), "/opt/homebrew/bin/node");
+        assert_eq!(
+            bundle_path("/opt/homebrew/bin/node"),
+            "/opt/homebrew/bin/node"
+        );
+    }
+
+    #[test]
+    fn service_process_rows_keep_pid_in_the_caption_column() {
+        let item = proc_item(ProcRow {
+            pid: 42,
+            name: "daemon".to_string(),
+            cpu: 1.5,
+            mem_kb: 2048,
+            cmd: "daemon".to_string(),
+            service: Some("daemon".to_string()),
+        });
+        assert_eq!(item["caption"], "PID 42");
+        assert!(
+            item["subtitle"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("服务 · ")),
+            "the service marker belongs beside the load, not in the PID column"
+        );
     }
 
     #[test]

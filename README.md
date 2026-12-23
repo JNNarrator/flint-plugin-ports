@@ -28,8 +28,8 @@
 ```bash
 cargo test
 cargo build --release
-flint plugin pack .            # → dev.flint.ports-0.1.0.flintplugin
-flint plugin install dev.flint.ports-0.1.0.flintplugin
+flint plugin pack .            # → dev.flint.ports-0.2.2.flintplugin
+flint plugin install dev.flint.ports-0.2.2.flintplugin
 ```
 
 ## 数据来源
