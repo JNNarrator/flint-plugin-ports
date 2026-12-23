@@ -1,0 +1,100 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build (e.g. v0.2.0)"
+        required: true
+      publish:
+        description: "Upload the built packages to the GitHub release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - id: tag
+        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' plugin.toml | head -1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Tag matches the manifest
+        run: test "v${{ steps.version.outputs.version }}" = "${{ steps.tag.outputs.tag }}"
+
+  macos:
+    needs: prepare
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo build --release --target aarch64-apple-darwin
+      - run: cargo build --release --target x86_64-apple-darwin
+      - name: Pack
+        run: |
+          mkdir -p stage
+          lipo -create \
+            target/aarch64-apple-darwin/release/flint-plugin-ports \
+            target/x86_64-apple-darwin/release/flint-plugin-ports \
+            -output stage/flint-plugin-ports
+          cp plugin.toml README.md stage/
+          python3 -c "import zipfile; z=zipfile.ZipFile('dev.flint.ports-${{ needs.prepare.outputs.version }}-macos-universal.flintplugin','w',zipfile.ZIP_DEFLATED); [z.write('stage/'+f, f) for f in ('plugin.toml','flint-plugin-ports','README.md')]; z.close()"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: "*.flintplugin"
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Pack
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item plugin.toml,README.md stage
+          Copy-Item target/release/flint-plugin-ports.exe stage
+          python -c "import zipfile,os; z=zipfile.ZipFile('dev.flint.ports-${{ needs.prepare.outputs.version }}-windows-x86_64.flintplugin','w',zipfile.ZIP_DEFLATED); [z.write(os.path.join('stage',f), f) for f in ('plugin.toml','flint-plugin-ports.exe','README.md')]; z.close()"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: "*.flintplugin"
+
+  publish:
+    needs: [prepare, macos, windows]
+    if: ${{ github.event_name == 'push' || inputs.publish }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: List packages
+        run: find artifacts -type f -name '*.flintplugin'
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          files: artifacts/**/*.flintplugin
+          generate_release_notes: true
+          overwrite_files: true
