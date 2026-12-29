@@ -1,13 +1,14 @@
 schema = "spark/1"
 id = "dev.flint.ports"
 name = "端口与进程"
-version = "0.2.2"
-description = "查看监听端口与占用进程，按端口或进程名搜索，结束进程"
+version = "0.3.0"
+description = "查看监听端口与占用进程，按端口或进程名搜索，结束进程，调整进程优先级"
 entry = "flint-plugin-ports"
 # A port list is something you keep open while restarting a dev server; it
 # opens as a tab in Flint's shared workspace, independent of the launcher page.
 keyword = "端口"
 # ui.window: the list tab. shell.exec: lsof/ps (netstat/tasklist), one permission
 # prompt with "always allow". process.kill: the 结束 chip. clipboard.write:
-# copying an address or a command line.
-capabilities = ["ui.window", "shell.exec", "process.kill", "clipboard.write"]
+# copying an address or a command line. process.set_priority: the 降低 / 恢复优先级
+# chip (medium risk, granted at install).
+capabilities = ["ui.window", "shell.exec", "process.kill", "process.set_priority", "clipboard.write"]

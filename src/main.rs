@@ -6,6 +6,8 @@
 //!   (Windows). Both are read-only queries; the host shows one permission
 //!   prompt for the capability, and "always allow" makes it permanent.
 //! - `process.kill` stops a process after a second click on the same row.
+//! - `process.set_priority` lowers a process (`below`) and the same action puts
+//!   it back to `normal`.
 //!
 //! The plugin never parses a shell string: `shell.exec` takes an argv array,
 //! and the parsers here are pure functions with fixtures in the tests, so the
@@ -18,7 +20,7 @@
 //! the port list and the process list side by side as two filters, with a
 //! refresh that re-reads both without closing anything.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -211,6 +213,10 @@ struct App {
     /// cannot be started again from here; keeping it in the list as 已停止 is
     /// what makes stop/start a round trip.
     remembered: Vec<Service>,
+    /// Pids this session lowered to `below` with the 降低优先级 action, so the
+    /// same action can put them back to `normal` (we do not read the current
+    /// priority back from the OS).
+    lowered: HashSet<u32>,
 }
 
 impl App {
@@ -399,6 +405,7 @@ impl App {
             (Some(id), "start_service") => self.service_action(reader, writer, id, "start"),
             (Some(id), "restart_service") => self.service_action(reader, writer, id, "restart"),
             (Some(id), "kill") => self.kill_row(reader, writer, id),
+            (Some(id), "priority") => self.toggle_priority(reader, writer, id),
             (Some(id), _) => self.copy_row(reader, writer, id),
             (None, "refresh") => {
                 let before = self.snapshot.at;
@@ -621,6 +628,60 @@ impl App {
         }
     }
 
+    /// 降低 / 恢复正常优先级. `process.set_priority` is a medium-risk capability
+    /// granted at install, so there is no per-call prompt. We remember which
+    /// pids we lowered this session (the OS priority is not read back), so the
+    /// same action can put them back to normal.
+    fn toggle_priority(&mut self, reader: &mut impl Read, writer: &mut impl Write, id: u64) {
+        let (pid, port) = decode_id(id);
+        if pid <= 1 {
+            self.status = Some("这个进程不能调整优先级".to_string());
+            return;
+        }
+        let name = match port {
+            Some(port) => self
+                .snapshot
+                .ports
+                .iter()
+                .find(|item| item.pid == pid && item.port == port)
+                .map(|item| item.name.clone())
+                .unwrap_or_else(|| pid.to_string()),
+            None => self
+                .snapshot
+                .procs
+                .iter()
+                .find(|proc| proc.pid == pid)
+                .map(|proc| short_name(&proc.cmd))
+                .unwrap_or_else(|| pid.to_string()),
+        };
+        let lowered = self.lowered.contains(&pid);
+        let (level, restore) = if lowered {
+            ("normal", true)
+        } else {
+            ("below", false)
+        };
+        match ask_host(
+            reader,
+            writer,
+            "process.set_priority",
+            json!({ "pid": pid, "level": level }),
+        ) {
+            Ok(_) => {
+                if restore {
+                    self.lowered.remove(&pid);
+                } else {
+                    self.lowered.insert(pid);
+                }
+                self.status = Some(if restore {
+                    format!("已恢复优先级：{name}（PID {pid}）")
+                } else {
+                    format!("已降低优先级：{name}（PID {pid}）")
+                });
+            }
+            Err(error) => self.status = Some(format!("设置优先级失败：{error}")),
+        }
+    }
+
     /// The service that owns a process. launchd tracks the job's own pid, but
     /// a formula may start a wrapper (`mysqld_safe`) that forks the real
     /// daemon, so a pid match alone misses the process listening on the port.
@@ -833,7 +894,10 @@ impl App {
                 .proc_rows(&needle)
                 .into_iter()
                 .take(100)
-                .map(proc_item)
+                .map(|row| {
+                    let lowered = self.lowered.contains(&row.pid);
+                    proc_item(row, lowered)
+                })
                 .collect(),
             Mode::Services => self
                 .service_rows(&needle)
@@ -1069,7 +1133,7 @@ fn port_item(row: PortRow) -> Value {
     })
 }
 
-fn proc_item(row: ProcRow) -> Value {
+fn proc_item(row: ProcRow, lowered: bool) -> Value {
     let load = if row.cpu > 0.0 {
         format!("{:.1}% · {}", row.cpu, format_kb(row.mem_kb))
     } else {
@@ -1098,6 +1162,12 @@ fn proc_item(row: ProcRow) -> Value {
             json!({ "id": "restart_service", "title": "重启", "kind": "custom", "primary": false }),
         );
     } else {
+        actions.push(json!({
+            "id": "priority",
+            "title": if lowered { "恢复正常优先级" } else { "降低优先级" },
+            "kind": "custom",
+            "primary": false
+        }));
         actions.push(json!({ "id": "kill", "title": "结束", "kind": "custom", "primary": false }));
     }
     json!({
@@ -1925,14 +1995,17 @@ Active Connections
 
     #[test]
     fn service_process_rows_keep_pid_in_the_caption_column() {
-        let item = proc_item(ProcRow {
-            pid: 42,
-            name: "daemon".to_string(),
-            cpu: 1.5,
-            mem_kb: 2048,
-            cmd: "daemon".to_string(),
-            service: Some("daemon".to_string()),
-        });
+        let item = proc_item(
+            ProcRow {
+                pid: 42,
+                name: "daemon".to_string(),
+                cpu: 1.5,
+                mem_kb: 2048,
+                cmd: "daemon".to_string(),
+                service: Some("daemon".to_string()),
+            },
+            false,
+        );
         assert_eq!(item["caption"], "PID 42");
         assert!(
             item["subtitle"]
@@ -1947,5 +2020,40 @@ Active Connections
         assert_eq!(format_kb(512), "512 KB");
         assert_eq!(format_kb(2048), "2 MB");
         assert_eq!(format_kb(3 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn process_rows_offer_a_priority_toggle() {
+        let row = || ProcRow {
+            pid: 77,
+            name: "node".into(),
+            cpu: 12.0,
+            mem_kb: 4096,
+            cmd: "node server.js".into(),
+            service: None,
+        };
+        let title = |item: &Value| {
+            item["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| action["id"] == "priority")
+                .and_then(|action| action["title"].as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(
+            title(&proc_item(row(), false)).as_deref(),
+            Some("降低优先级")
+        );
+        assert_eq!(
+            title(&proc_item(row(), true)).as_deref(),
+            Some("恢复正常优先级")
+        );
+        // A service row keeps its stop/restart actions and has no priority toggle.
+        let service = ProcRow {
+            service: Some("daemon".into()),
+            ..row()
+        };
+        assert!(title(&proc_item(service, false)).is_none());
     }
 }
